@@ -42,6 +42,7 @@ namespace Fooyin {
 void DlnaPlugin::initialise(const CorePluginContext& context)
 {
     m_network = context.networkAccess;
+    m_playlistHandler = context.playlistHandler;
 
     // Route known DLNA resource URLs through DlnaStreamDevice (stall
     // detection + byte-range resume); everything else falls through to
@@ -77,7 +78,7 @@ void DlnaPlugin::showDlnaDialog()
 
     m_dialog = new Dlna::DlnaBrowserDialog(m_network ? m_network.get() : nullptr, m_trackSelection,
                                            m_actionManager, m_provider ? m_provider.get() : nullptr,
-                                           Utils::getMainWindow());
+                                           m_playlistHandler, Utils::getMainWindow());
     m_dialog->setAttribute(Qt::WA_DeleteOnClose);
     m_dialog->show();
 }

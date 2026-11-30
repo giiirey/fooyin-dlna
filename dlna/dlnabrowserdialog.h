@@ -38,6 +38,7 @@
 
 class QAction;
 class QComboBox;
+class QPoint;
 class QPushButton;
 class QLabel;
 class QTreeWidget;
@@ -46,6 +47,7 @@ class QTableView;
 
 namespace Fooyin {
 class ActionManager;
+class PlaylistHandler;
 } // namespace Fooyin
 
 namespace Fooyin::Dlna {
@@ -69,7 +71,8 @@ class DlnaItemsModel : public QAbstractTableModel
 public:
     enum Column
     {
-        Title = 0,
+        TrackNumber = 0,
+        Title,
         Artist,
         Album,
         Genre,
@@ -92,8 +95,24 @@ public:
     [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation,
                                      int role = Qt::DisplayRole) const override;
 
+    /*!
+     * Sort the entries by @p column. The table view calls this when a header
+     * section is clicked; the column and order are remembered so that newly
+     * loaded folders are sorted the same way. Default: track number ascending.
+     */
+    void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override;
+
 private:
+    /*!
+     * Whether @p a comes before @p b in @p column. Numeric columns (track
+     * number, length, bitrate, size) compare as numbers so that "2" sorts
+     * before "10"; the rest compare as text.
+     */
+    [[nodiscard]] bool lessThanColumn(Column column, const DlnaEntry& a, const DlnaEntry& b) const;
+
     DlnaEntryList m_entries;
+    Column m_sortColumn{TrackNumber};
+    Qt::SortOrder m_sortOrder{Qt::AscendingOrder};
 };
 
 /*!
@@ -110,7 +129,7 @@ class DlnaBrowserDialog : public QDialog
 public:
     DlnaBrowserDialog(QNetworkAccessManager* network, TrackSelectionController* trackSelection,
                       ActionManager* actionManager, DlnaRemoteSourceProvider* provider,
-                      QWidget* parent = nullptr);
+                      PlaylistHandler* playlistHandler, QWidget* parent = nullptr);
 
 private:
     void setupUi();
@@ -126,8 +145,15 @@ private:
     void setTableEntries(const DlnaEntryList& items);
     void playSelected();
     void addToPlaylist();
+    void createPlaylist();
     void queueSelected();
-    void executeAction(TrackAction action);
+    void executeAction(TrackAction action, const QString& playlistName = {});
+    void executeActionOnEntries(TrackAction action, const DlnaEntryList& entries,
+                                const QString& playlistName = {});
+    void showTreeContextMenu(const QPoint& pos);
+    void runActionOnFolder(const QString& objectId, TrackAction action);
+    void runPendingAction(const QString& objectId, const DlnaEntryList& entries);
+    void clearPendingAction();
     void updateActionState();
     void loadServers();
     void persistServers();
@@ -141,8 +167,16 @@ private:
     void continueRestore();
     [[nodiscard]] QStringList containerPath(const QTreeWidgetItem* item) const;
     [[nodiscard]] int indexOfServer(const QString& address) const;
-    [[nodiscard]] bool addCurrentPlaylistEnabled() const;
+    [[nodiscard]] bool addCurrentPlaylistEnabled(const DlnaEntryList& entries) const;
     [[nodiscard]] DlnaEntryList selectedEntries() const;
+    /*!
+     * Name for a new playlist built from @p entries: "albumartist - album" when
+     * all tracks belong to one album, "artist" when they share one artist,
+     * otherwise "New playlist". Missing metadata does not break the match.
+     * A name that a playlist already uses falls back to "New playlist", since
+     * fooyin would reuse that playlist and replace its tracks.
+     */
+    [[nodiscard]] QString playlistNameForEntries(const DlnaEntryList& entries) const;
     [[nodiscard]] QString currentServerAddress() const;
     void setStatus(const QString& text);
 
@@ -150,6 +184,7 @@ private:
     TrackSelectionController* m_trackSelection;
     ActionManager* m_actionManager;
     DlnaRemoteSourceProvider* m_provider;
+    PlaylistHandler* m_playlistHandler;
     QAction* m_addCurrentAction;
     WidgetContext* m_context;
 
@@ -163,6 +198,7 @@ private:
     DlnaItemsModel* m_itemsModel;
     QPushButton* m_playButton;
     QPushButton* m_addButton;
+    QPushButton* m_createPlaylistButton;
     QPushButton* m_queueButton;
     QLabel* m_countLabel;
 
@@ -182,5 +218,9 @@ private:
     QStringList m_restorePath;
     bool m_restoring{false};
     bool m_connected{false};
+    // Context-menu action waiting for a folder whose items are not cached yet:
+    // TrackAction::None means nothing is pending.
+    TrackAction m_pendingAction{TrackAction::None};
+    QString m_pendingActionObjectId;
 };
 } // namespace Fooyin::Dlna

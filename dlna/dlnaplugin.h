@@ -67,6 +67,7 @@ private:
     std::shared_ptr<Dlna::DlnaRemoteSourceProvider> m_provider;
     ActionManager* m_actionManager{nullptr};
     TrackSelectionController* m_trackSelection{nullptr};
+    PlaylistHandler* m_playlistHandler{nullptr};
     QPointer<Dlna::DlnaBrowserDialog> m_dialog;
 };
 } // namespace Fooyin

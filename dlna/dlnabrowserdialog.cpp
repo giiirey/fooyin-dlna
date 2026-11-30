@@ -23,6 +23,7 @@
 #include "dlnabrowserdialog.h"
 #include "dlnatrack.h"
 
+#include <core/playlist/playlisthandler.h>
 #include <core/track.h>
 #include <gui/guiconstants.h>
 #include <utils/actions/actionmanager.h>
@@ -41,11 +42,17 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMenu>
 #include <QPushButton>
+#include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QTableView>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+
+#include <algorithm>
+#include <numeric>
+#include <vector>
 
 using namespace Qt::StringLiterals;
 
@@ -105,6 +112,21 @@ QString codecName(const QString& mimeType)
     if(m.contains(u"mp4"_s) || m.contains(u"aac"_s) || m.contains(u"m4a"_s)) return u"M4A"_s;
     return {};
 }
+
+int trackNumberKey(const QString& raw)
+{
+    // "12", "012", "12/14" -> 12; empty -> 0, so tracks without a number sort
+    // first in ascending order instead of mixing with the numbered ones.
+    int n = 0;
+    for(int i = 0; i < raw.size(); ++i) {
+        const ushort c = raw.at(i).unicode();
+        if(c < '0' || c > '9') {
+            break;
+        }
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -118,6 +140,14 @@ void DlnaItemsModel::setEntries(const DlnaEntryList& entries)
 {
     beginResetModel();
     m_entries = entries;
+    // A newly loaded folder keeps the sort the user last chose (by default the
+    // track number, ascending).
+    if(m_entries.size() > 1) {
+        const bool ascending = m_sortOrder == Qt::AscendingOrder;
+        std::stable_sort(m_entries.begin(), m_entries.end(), [this, ascending](const DlnaEntry& a, const DlnaEntry& b) {
+            return ascending ? lessThanColumn(m_sortColumn, a, b) : lessThanColumn(m_sortColumn, b, a);
+        });
+    }
     endResetModel();
 }
 
@@ -153,6 +183,7 @@ QVariant DlnaItemsModel::data(const QModelIndex& index, int role) const
 
     if(role == Qt::DisplayRole) {
         switch(static_cast<Column>(index.column())) {
+        case TrackNumber: return e.trackNumber;
         case Title: return e.title;
         case Artist: return e.artist;
         case Album: return e.album;
@@ -176,6 +207,7 @@ QVariant DlnaItemsModel::headerData(int section, Qt::Orientation orientation, in
         return {};
     }
     switch(static_cast<Column>(section)) {
+    case TrackNumber: return QObject::tr("Track");
     case Title: return QObject::tr("Title");
     case Artist: return QObject::tr("Artist");
     case Album: return QObject::tr("Album");
@@ -188,17 +220,80 @@ QVariant DlnaItemsModel::headerData(int section, Qt::Orientation orientation, in
     }
 }
 
+bool DlnaItemsModel::lessThanColumn(Column column, const DlnaEntry& a, const DlnaEntry& b) const
+{
+    switch(column) {
+    case TrackNumber: return trackNumberKey(a.trackNumber) < trackNumberKey(b.trackNumber);
+    case Title: return a.title < b.title;
+    case Artist: return a.artist < b.artist;
+    case Album: return a.album < b.album;
+    case Genre: return a.genre < b.genre;
+    case Duration: return a.durationMs < b.durationMs;
+    case Format: return a.mimeType < b.mimeType;
+    case Bitrate: return a.bitrate < b.bitrate;
+    case Size: return a.size < b.size;
+    default: return false;
+    }
+}
+
+void DlnaItemsModel::sort(int column, Qt::SortOrder order)
+{
+    if(column < 0 || column >= ColumnCount) {
+        return;
+    }
+    m_sortColumn = static_cast<Column>(column);
+    m_sortOrder = order;
+    const int n = static_cast<int>(m_entries.size());
+    if(n < 2) {
+        return;
+    }
+
+    std::vector<int> perm(n);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::stable_sort(perm.begin(), perm.end(), [this, column, order](int a, int b) {
+        const DlnaEntry& lhs = m_entries.at(a);
+        const DlnaEntry& rhs = m_entries.at(b);
+        return order == Qt::AscendingOrder ? lessThanColumn(static_cast<Column>(column), lhs, rhs)
+                                          : lessThanColumn(static_cast<Column>(column), rhs, lhs);
+    });
+
+    // Remap the persistent indexes so that the selection stays on the same
+    // rows' entries instead of being cleared by a model reset.
+    const QModelIndexList persistent = persistentIndexList();
+    std::vector<int> newRow(n);
+    for(int i = 0; i < n; ++i) {
+        newRow[perm.at(i)] = i;
+    }
+
+    layoutAboutToBeChanged();
+    QModelIndexList remapped;
+    remapped.reserve(persistent.size());
+    for(const QModelIndex& index : persistent) {
+        remapped.push_back(createIndex(newRow.at(index.row()), index.column()));
+    }
+    changePersistentIndexList(persistent, remapped);
+
+    DlnaEntryList sorted;
+    sorted.reserve(n);
+    for(int i = 0; i < n; ++i) {
+        sorted.push_back(m_entries.at(perm.at(i)));
+    }
+    m_entries = std::move(sorted);
+    layoutChanged();
+}
+
 // ---------------------------------------------------------------------------
 // DlnaBrowserDialog
 // ---------------------------------------------------------------------------
 DlnaBrowserDialog::DlnaBrowserDialog(QNetworkAccessManager* network, TrackSelectionController* trackSelection,
                                      ActionManager* actionManager, DlnaRemoteSourceProvider* provider,
-                                     QWidget* parent)
+                                     PlaylistHandler* playlistHandler, QWidget* parent)
     : QDialog{parent}
     , m_controller{new DlnaBrowserController(network, this)}
     , m_trackSelection{trackSelection}
     , m_actionManager{actionManager}
     , m_provider{provider}
+    , m_playlistHandler{playlistHandler}
     , m_addCurrentAction{nullptr}
     , m_context{nullptr}
     , m_serverCombo{nullptr}
@@ -211,6 +306,7 @@ DlnaBrowserDialog::DlnaBrowserDialog(QNetworkAccessManager* network, TrackSelect
     , m_itemsModel{nullptr}
     , m_playButton{nullptr}
     , m_addButton{nullptr}
+    , m_createPlaylistButton{nullptr}
     , m_queueButton{nullptr}
     , m_countLabel{nullptr}
 {
@@ -295,6 +391,11 @@ void DlnaBrowserDialog::setupUi()
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->verticalHeader()->setVisible(false);
+    // Default ordering: track number ascending, so tracks of an album come in
+    // play order rather than in whatever order the server returned them.
+    m_table->sortByColumn(DlnaItemsModel::TrackNumber, Qt::AscendingOrder);
+    m_table->horizontalHeader()->setSortIndicator(DlnaItemsModel::TrackNumber, Qt::AscendingOrder);
+    m_table->setColumnWidth(DlnaItemsModel::TrackNumber, 60);
 
     auto* splitter = new QSplitter(Qt::Horizontal);
     splitter->addWidget(m_tree);
@@ -306,13 +407,18 @@ void DlnaBrowserDialog::setupUi()
     auto* bottomRow = new QHBoxLayout;
     m_playButton = new QPushButton(tr("Play"));
     m_addButton = new QPushButton(tr("Add to playlist"));
+    m_createPlaylistButton = new QPushButton(tr("Create playlist"));
+    m_createPlaylistButton->setToolTip(tr("Create a new playlist named after the selected album or artist "
+                                         "(\"New playlist\" if a playlist with that name already exists)"));
     m_queueButton = new QPushButton(tr("Queue"));
     m_countLabel = new QLabel;
     m_playButton->setEnabled(false);
     m_addButton->setEnabled(false);
+    m_createPlaylistButton->setEnabled(false);
     m_queueButton->setEnabled(false);
     bottomRow->addWidget(m_playButton);
     bottomRow->addWidget(m_addButton);
+    bottomRow->addWidget(m_createPlaylistButton);
     bottomRow->addWidget(m_queueButton);
     bottomRow->addStretch(1);
     bottomRow->addWidget(m_countLabel);
@@ -323,6 +429,7 @@ void DlnaBrowserDialog::setupUi()
     connect(m_removeServerButton, &QPushButton::clicked, this, &DlnaBrowserDialog::onRemoveServer);
     connect(m_playButton, &QPushButton::clicked, this, &DlnaBrowserDialog::playSelected);
     connect(m_addButton, &QPushButton::clicked, this, &DlnaBrowserDialog::addToPlaylist);
+    connect(m_createPlaylistButton, &QPushButton::clicked, this, &DlnaBrowserDialog::createPlaylist);
     connect(m_queueButton, &QPushButton::clicked, this, &DlnaBrowserDialog::queueSelected);
     connect(m_table, &QTableView::doubleClicked, this, [this](const QModelIndex&) { playSelected(); });
     connect(m_tree, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem* item) {
@@ -347,6 +454,10 @@ void DlnaBrowserDialog::setupUi()
             });
     connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             [this](const QItemSelection&, const QItemSelection&) { updateActionState(); });
+
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_tree, &QTreeView::customContextMenuRequested, this,
+            &DlnaBrowserDialog::showTreeContextMenu);
 }
 
 void DlnaBrowserDialog::onConnect()
@@ -368,6 +479,7 @@ void DlnaBrowserDialog::onConnect()
     m_subtreeCache.clear();
     m_subtreeExceeded.clear();
     m_activeSubtreeWalk.clear();
+    clearPendingAction();
     m_connectButton->setEnabled(false);
     m_controller->connectServer(hostPort);
 }
@@ -792,10 +904,15 @@ void DlnaBrowserDialog::onSubtreeLoaded(const QString& objectId, const DlnaEntry
     if(exceeded) {
         m_subtreeExceeded.insert(objectId);
         setTableEntries({});
+        if(m_pendingAction != TrackAction::None && objectId == m_pendingActionObjectId) {
+            clearPendingAction();
+            setStatus(tr("The folder is too large to list completely."));
+        }
         return;
     }
     m_subtreeCache.insert(objectId, entries);
     setTableEntries(entries);
+    runPendingAction(objectId, entries);
 }
 
 void DlnaBrowserDialog::setTableEntries(const DlnaEntryList& items)
@@ -826,18 +943,28 @@ void DlnaBrowserDialog::queueSelected()
     }
 }
 
-void DlnaBrowserDialog::executeAction(TrackAction action)
+void DlnaBrowserDialog::createPlaylist()
 {
-    if(!m_trackSelection) {
-        return;
-    }
     const DlnaEntryList selected = selectedEntries();
-    if(selected.empty()) {
+    if(!selected.empty()) {
+        executeAction(TrackAction::SendNewPlaylist, playlistNameForEntries(selected));
+    }
+}
+
+void DlnaBrowserDialog::executeAction(TrackAction action, const QString& playlistName)
+{
+    executeActionOnEntries(action, selectedEntries(), playlistName);
+}
+
+void DlnaBrowserDialog::executeActionOnEntries(TrackAction action, const DlnaEntryList& entries,
+                                              const QString& playlistName)
+{
+    if(!m_trackSelection || entries.empty()) {
         return;
     }
 
     TrackSelection selection;
-    for(const DlnaEntry& e : selected) {
+    for(const DlnaEntry& e : entries) {
         selection.tracks.push_back(trackForEntry(e, m_provider));
     }
     m_trackSelection->changeSelectedTracks(m_context, selection);
@@ -847,17 +974,108 @@ void DlnaBrowserDialog::executeAction(TrackAction action)
         options |= PlaylistAction::TempPlaylist;
         options |= PlaylistAction::StartPlayback;
     }
-    m_trackSelection->executeAction(action, options);
+    m_trackSelection->executeAction(action, options, playlistName);
 }
 
-bool DlnaBrowserDialog::addCurrentPlaylistEnabled() const
+// ---------------------------------------------------------------------------
+// Tree context menu: the same actions as the bottom buttons, but applied to
+// every item of the folder instead of to the table selection. The table shows a
+// folder's whole subtree, so "all" means that same set of items.
+// ---------------------------------------------------------------------------
+void DlnaBrowserDialog::showTreeContextMenu(const QPoint& pos)
+{
+    if(!m_connected) {
+        return;
+    }
+    // pos is in the tree's viewport coordinates.
+    QTreeWidgetItem* item = m_tree->itemAt(pos);
+    if(!item) {
+        return;
+    }
+    const QString objectId = item->data(0, Qt::UserRole).toString();
+    if(objectId.isEmpty()) {
+        return;
+    }
+    m_tree->setCurrentItem(item);
+
+    const bool cached = m_subtreeCache.contains(objectId);
+    const DlnaEntryList known = cached ? m_subtreeCache.value(objectId) : DlnaEntryList{};
+    const bool tooLarge = m_subtreeExceeded.contains(objectId);
+    // A folder that has not been browsed yet is fetched on demand when an entry
+    // is used, so its entries are enabled even when nothing is cached.
+    const bool canRun = !tooLarge && (!cached || !known.empty());
+
+    QMenu menu(tr("Folder"), m_tree);
+    auto addEntry = [this, &menu, objectId, canRun](TrackAction action, const QString& label, bool enabled) {
+        QAction* entry = menu.addAction(label);
+        entry->setEnabled(enabled);
+        connect(entry, &QAction::triggered, this, [this, action, objectId] {
+            runActionOnFolder(objectId, action);
+        });
+    };
+
+    addEntry(TrackAction::Play, tr("Play all"), canRun);
+    addEntry(TrackAction::AddCurrentPlaylist, tr("Add all to playlist"),
+             canRun && (known.empty() || addCurrentPlaylistEnabled(known)));
+    addEntry(TrackAction::SendNewPlaylist, tr("Create playlist"), canRun);
+    addEntry(TrackAction::AddToQueue, tr("Queue all"), canRun);
+
+    // pos is in the tree's viewport coordinates, so itemAt takes it as is and
+    // the menu is popped up at the equivalent global position.
+    menu.exec(m_tree->viewport()->mapToGlobal(pos));
+}
+
+void DlnaBrowserDialog::runActionOnFolder(const QString& objectId, TrackAction action)
+{
+    if(!m_connected || objectId.isEmpty()) {
+        return;
+    }
+    if(m_subtreeCache.contains(objectId)) {
+        const DlnaEntryList entries = m_subtreeCache.value(objectId);
+        if(entries.empty()) {
+            setStatus(tr("The folder has no playable items."));
+            return;
+        }
+        const QString name = action == TrackAction::SendNewPlaylist ? playlistNameForEntries(entries) : QString{};
+        executeActionOnEntries(action, entries, name);
+        return;
+    }
+    // The folder's items are not known yet: remember the action and run it when
+    // the walk answers, since showFolderFiles may need a browse before that.
+    m_pendingAction = action;
+    m_pendingActionObjectId = objectId;
+    showFolderFiles(objectId);
+}
+
+void DlnaBrowserDialog::runPendingAction(const QString& objectId, const DlnaEntryList& entries)
+{
+    if(m_pendingAction == TrackAction::None || objectId != m_pendingActionObjectId) {
+        return;
+    }
+    const TrackAction action = m_pendingAction;
+    clearPendingAction();
+    if(entries.empty()) {
+        setStatus(tr("The folder has no playable items."));
+        return;
+    }
+    const QString name = action == TrackAction::SendNewPlaylist ? playlistNameForEntries(entries) : QString{};
+    executeActionOnEntries(action, entries, name);
+}
+
+void DlnaBrowserDialog::clearPendingAction()
+{
+    m_pendingAction = TrackAction::None;
+    m_pendingActionObjectId.clear();
+}
+
+bool DlnaBrowserDialog::addCurrentPlaylistEnabled(const DlnaEntryList& entries) const
 {
     if(!m_trackSelection || !m_addCurrentAction) {
         return true;
     }
 
     TrackSelection selection;
-    for(const DlnaEntry& e : selectedEntries()) {
+    for(const DlnaEntry& e : entries) {
         selection.tracks.push_back(trackForEntry(e, m_provider));
     }
 
@@ -868,12 +1086,14 @@ bool DlnaBrowserDialog::addCurrentPlaylistEnabled() const
 
 void DlnaBrowserDialog::updateActionState()
 {
-    const int count = selectedEntries().size();
+    const DlnaEntryList selected = selectedEntries();
+    const int count = static_cast<int>(selected.size());
     const bool hasAny = !m_itemsModel->entries().empty();
     const bool hasSel = count > 0;
     m_playButton->setEnabled(m_connected && hasAny);
-    m_addButton->setEnabled(m_connected && hasSel && addCurrentPlaylistEnabled());
+    m_addButton->setEnabled(m_connected && hasSel && addCurrentPlaylistEnabled(selected));
     m_queueButton->setEnabled(m_connected && hasSel);
+    m_createPlaylistButton->setEnabled(m_connected && hasSel);
     if(hasSel) {
         m_countLabel->setText(tr("%1 of %2 selected").arg(count).arg(static_cast<int>(m_itemsModel->entries().size())));
     }
@@ -893,10 +1113,64 @@ DlnaEntryList DlnaBrowserDialog::selectedEntries() const
         return result;
     }
     const QModelIndexList indexes = selection->selectedRows();
+    const auto* proxy = qobject_cast<const QSortFilterProxyModel*>(selection->model());
     for(const QModelIndex& index : indexes) {
-        result.push_back(m_itemsModel->entryAt(index.row()));
+        const QModelIndex source = proxy ? proxy->mapToSource(index) : index;
+        result.push_back(m_itemsModel->entryAt(source.row()));
     }
     return result;
+}
+
+QString DlnaBrowserDialog::playlistNameForEntries(const DlnaEntryList& entries) const
+{
+    const QString newPlaylistName = tr("New playlist");
+    QString album;
+    QString albumArtist;
+    QString artist;
+    bool sameAlbum = true;
+    bool sameArtist = true;
+
+    for(const DlnaEntry& e : entries) {
+        const QString entryArtist = e.artist.trimmed();
+        const QString entryAlbumArtist = (e.albumArtist.isEmpty() ? e.artist : e.albumArtist).trimmed();
+        const QString entryAlbum = e.album.trimmed();
+
+        if(!entryAlbum.isEmpty() && !entryAlbumArtist.isEmpty()) {
+            if(album.isEmpty()) {
+                album = entryAlbum;
+                albumArtist = entryAlbumArtist;
+            }
+            else if(entryAlbum != album || entryAlbumArtist != albumArtist) {
+                sameAlbum = false;
+            }
+        }
+        if(!entryArtist.isEmpty()) {
+            if(artist.isEmpty()) {
+                artist = entryArtist;
+            }
+            else if(entryArtist != artist) {
+                sameArtist = false;
+            }
+        }
+    }
+
+    QString name;
+    if(sameAlbum && !album.isEmpty()) {
+        name = albumArtist + u" - "_s + album;
+    }
+    else if(sameArtist && !artist.isEmpty()) {
+        name = artist;
+    }
+    else {
+        name = newPlaylistName;
+    }
+
+    // A name already used by a playlist would be reused by fooyin and its
+    // tracks replaced, so fall back to the generic name in that case.
+    if(m_playlistHandler && m_playlistHandler->playlistByName(name)) {
+        return newPlaylistName;
+    }
+    return name;
 }
 
 void DlnaBrowserDialog::setStatus(const QString& text)
