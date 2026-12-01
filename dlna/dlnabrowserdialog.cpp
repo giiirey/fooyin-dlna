@@ -42,6 +42,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QPushButton>
 #include <QSortFilterProxyModel>
@@ -147,13 +148,13 @@ DlnaItemsModel::DlnaItemsModel(QObject* parent)
     : QAbstractTableModel{parent}
 { }
 
-void DlnaItemsModel::setEntries(const DlnaEntryList& entries)
+void DlnaItemsModel::setEntries(const DlnaEntryList& entries, bool preserveOrder)
 {
     beginResetModel();
     m_entries = entries;
     // A newly loaded folder keeps the sort the user last chose (by default the
-    // track number, ascending).
-    if(m_entries.size() > 1) {
+    // track number, ascending). Search results keep their relevance order.
+    if(!preserveOrder && m_entries.size() > 1) {
         const bool ascending = m_sortOrder == Qt::AscendingOrder;
         std::stable_sort(m_entries.begin(), m_entries.end(), [this, ascending](const DlnaEntry& a, const DlnaEntry& b) {
             return ascending ? lessThanColumn(m_sortColumn, a, b) : lessThanColumn(m_sortColumn, b, a);
@@ -204,6 +205,7 @@ QVariant DlnaItemsModel::data(const QModelIndex& index, int role) const
         case Format: return codecName(e.mimeType);
         case Bitrate: return e.bitrate > 0 ? QString::number(e.bitrate) : QString{};
         case Size: return formatSize(e.size);
+        case Path: return e.containerPath;
         default: return {};
         }
     }
@@ -229,6 +231,7 @@ QVariant DlnaItemsModel::headerData(int section, Qt::Orientation orientation, in
     case Format: return QObject::tr("Format");
     case Bitrate: return QObject::tr("Bitrate");
     case Size: return QObject::tr("Size");
+    case Path: return QObject::tr("Path");
     default: return {};
     }
 }
@@ -246,6 +249,7 @@ bool DlnaItemsModel::lessThanColumn(Column column, const DlnaEntry& a, const Dln
     case Format: return a.mimeType < b.mimeType;
     case Bitrate: return a.bitrate < b.bitrate;
     case Size: return a.size < b.size;
+    case Path: return a.containerPath < b.containerPath;
     default: return false;
     }
 }
@@ -323,6 +327,10 @@ DlnaBrowserDialog::DlnaBrowserDialog(QNetworkAccessManager* network, TrackSelect
     , m_createPlaylistButton{nullptr}
     , m_queueButton{nullptr}
     , m_countLabel{nullptr}
+    , m_searchEdit{nullptr}
+    , m_searchButton{nullptr}
+    , m_rebuildButton{nullptr}
+    , m_index{}
 {
     setupUi();
 
@@ -346,6 +354,12 @@ DlnaBrowserDialog::DlnaBrowserDialog(QNetworkAccessManager* network, TrackSelect
     connect(m_controller, &DlnaBrowserController::connectFailed, this, &DlnaBrowserDialog::onConnectFailed);
     connect(m_controller, &DlnaBrowserController::childrenLoaded, this, &DlnaBrowserDialog::onChildrenLoaded);
     connect(m_controller, &DlnaBrowserController::subtreeLoaded, this, &DlnaBrowserDialog::onSubtreeLoaded);
+    connect(m_controller, &DlnaBrowserController::subtreeLevelSeen, this, [this](const QString& containerId,
+                                                                                 const DlnaEntryList& entries) {
+        m_index.addLevel(entries);
+        m_index.markCrawled(containerId);
+    });
+    connect(m_controller, &DlnaBrowserController::crawlLevelLoaded, this, &DlnaBrowserDialog::onCrawlLevelLoaded);
 
     loadServers();
     loadState();
@@ -426,6 +440,18 @@ void DlnaBrowserDialog::setupUi()
                                          "(\"New playlist\" if a playlist with that name already exists)"));
     m_queueButton = new QPushButton(tr("Queue"));
     m_countLabel = new QLabel;
+    m_searchEdit = new QLineEdit;
+    m_searchEdit->setPlaceholderText(tr("Search the local index"));
+    m_searchEdit->setMinimumWidth(220);
+    m_searchEdit->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_searchEdit->setToolTip(tr("Right-click to continue indexing where the last crawl stopped"));
+    m_searchButton = new QPushButton(tr("Search"));
+    m_searchButton->setEnabled(false);
+    m_searchButton->setToolTip(tr("Search the locally indexed items"));
+    m_rebuildButton = new QPushButton(tr("Rebuild index"));
+    m_rebuildButton->setEnabled(false);
+    m_rebuildButton->setToolTip(tr("Drop the stored index and walk the server again. Without eventing or a usable "
+                                   "SystemUpdateID this is the only way to notice changes."));
     m_playButton->setEnabled(false);
     m_addButton->setEnabled(false);
     m_createPlaylistButton->setEnabled(false);
@@ -435,6 +461,9 @@ void DlnaBrowserDialog::setupUi()
     bottomRow->addWidget(m_createPlaylistButton);
     bottomRow->addWidget(m_queueButton);
     bottomRow->addStretch(1);
+    bottomRow->addWidget(m_searchEdit);
+    bottomRow->addWidget(m_searchButton);
+    bottomRow->addWidget(m_rebuildButton);
     bottomRow->addWidget(m_countLabel);
     mainLayout->addLayout(bottomRow);
 
@@ -445,6 +474,20 @@ void DlnaBrowserDialog::setupUi()
     connect(m_addButton, &QPushButton::clicked, this, &DlnaBrowserDialog::addToPlaylist);
     connect(m_createPlaylistButton, &QPushButton::clicked, this, &DlnaBrowserDialog::createPlaylist);
     connect(m_queueButton, &QPushButton::clicked, this, &DlnaBrowserDialog::queueSelected);
+    connect(m_searchButton, &QPushButton::clicked, this, &DlnaBrowserDialog::onSearchClicked);
+    connect(m_searchEdit, &QLineEdit::returnPressed, this, &DlnaBrowserDialog::onSearchClicked);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString&) { updateSearchState(); });
+    connect(m_rebuildButton, &QPushButton::clicked, this, &DlnaBrowserDialog::onRebuildClicked);
+    connect(m_searchEdit, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        // Resume is a different thing from a rebuild: it keeps what is already
+        // indexed and only walks the folders that were never seen.
+        QMenu menu;
+        QAction* resume = menu.addAction(tr("Continue indexing"));
+        if(menu.exec(m_searchEdit->mapToGlobal(pos)) == resume) {
+            m_searchAfterCrawl = !m_searchEdit->text().trimmed().isEmpty();
+            startIndexCrawl(false);
+        }
+    });
     connect(m_table, &QTableView::doubleClicked, this, [this](const QModelIndex&) { playSelected(); });
     connect(m_tree, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem* item) {
         const QString objectId = item->data(0, Qt::UserRole).toString();
@@ -494,6 +537,17 @@ void DlnaBrowserDialog::onConnect()
     m_subtreeExceeded.clear();
     m_activeSubtreeWalk.clear();
     clearPendingAction();
+    m_crawlQueue.clear();
+    m_crawlSeen.clear();
+    m_crawling = false;
+    m_searchAfterCrawl = false;
+    m_crawlVisited = 0;
+    // The index survives a reconnect: it is per server and persisted, so an
+    // already complete index needs no network at all for search.
+    if(m_index.load(hostPort, m_controller->serverBase()) && !m_searchEdit->text().trimmed().isEmpty()) {
+        showSearchResults();
+    }
+    updateSearchState();
     m_connectButton->setEnabled(false);
     m_controller->connectServer(hostPort);
 }
@@ -797,6 +851,7 @@ void DlnaBrowserDialog::onConnected(const DlnaDeviceInfo& info)
     m_connectButton->setEnabled(true);
     setStatus(tr("Connected to %1 (%2)").arg(info.friendlyName, info.base));
     rememberServer(currentServerAddress(), info.friendlyName);
+    updateSearchState();
     // Go through loadContainer() so the root browse is tracked in
     // m_pendingObjectId and its response is not discarded as "stale".
     loadContainer(u"0"_s);
@@ -826,6 +881,11 @@ void DlnaBrowserDialog::onChildrenLoaded(const QString& objectId, const DlnaEntr
     // Remember that this container has been browsed so that re-expanding
     // it (or a stale signal) does not add its children a second time.
     m_loadedObjects.insert(objectId);
+    // Browsing only ever sees the levels the user opened, so this covers just
+    // this folder; a full index still needs the crawl. The level is marked as
+    // crawled so the crawl does not fetch it a second time.
+    m_index.addLevel(entries);
+    m_index.markCrawled(objectId);
 
     DlnaEntryList containers;
     for(const DlnaEntry& e : entries) {
@@ -934,6 +994,176 @@ void DlnaBrowserDialog::setTableEntries(const DlnaEntryList& items)
     m_itemsModel->setEntries(items);
     m_countLabel->setText(tr("%1 items").arg(static_cast<int>(items.size())));
     updateActionState();
+}
+
+// ---------------------------------------------------------------------------
+// Search over the local index.
+//
+// The index is not a server feature here: this server does not honor
+// SimpleQuery, so the only searchable copy of the library is the one built
+// from Browse responses. An index built by browsing alone covers just the
+// folders the user opened, which is why search triggers a crawl when the index
+// is not known to be complete.
+// ---------------------------------------------------------------------------
+void DlnaBrowserDialog::updateSearchState()
+{
+    const bool queryGiven = !m_searchEdit->text().trimmed().isEmpty();
+    m_searchButton->setEnabled(!m_crawling && m_connected && queryGiven);
+    m_rebuildButton->setEnabled(!m_crawling && m_connected);
+}
+
+void DlnaBrowserDialog::onRebuildClicked()
+{
+    if(!m_connected || m_crawling) {
+        return;
+    }
+    // A rebuild is the only way to notice changes: without eventing or a usable
+    // SystemUpdateID there is nothing to compare the stored index against.
+    m_searchAfterCrawl = !m_searchEdit->text().trimmed().isEmpty();
+    startIndexCrawl(true);
+}
+
+void DlnaBrowserDialog::onSearchClicked()
+{
+    const QString query = m_searchEdit->text().trimmed();
+    if(query.isEmpty()) {
+        setStatus(tr("Enter a search term."));
+        return;
+    }
+    if(!m_connected) {
+        setStatus(tr("Connect to a server first."));
+        return;
+    }
+    if(m_crawling) {
+        return;
+    }
+    if(m_index.isEmpty()) {
+        // Nothing indexed yet: build the index once, then search it.
+        m_searchAfterCrawl = true;
+        startIndexCrawl(true);
+        return;
+    }
+    showSearchResults();
+}
+
+void DlnaBrowserDialog::showSearchResults()
+{
+    const QString query = m_searchEdit->text().trimmed();
+    const DlnaEntryList results = m_index.search(query, MaxSearchResults);
+    m_itemsModel->setEntries(results, true); // relevance order
+
+    if(m_index.isComplete()) {
+        m_countLabel->setText(tr("%1 results (%2 items indexed)")
+                                  .arg(static_cast<int>(results.size()))
+                                  .arg(m_index.entryCount()));
+    }
+    else {
+        // "No results" here does not mean nothing matches: folders that were
+        // neither opened nor crawled are simply not in the index.
+        m_countLabel->setText(tr("%1 results from a partial index (%2 items, %3 folders crawled)")
+                                  .arg(static_cast<int>(results.size()))
+                                  .arg(m_index.entryCount())
+                                  .arg(m_index.crawledCount()));
+    }
+    updateActionState();
+}
+
+void DlnaBrowserDialog::startIndexCrawl(bool rebuild)
+{
+    if(!m_connected) {
+        return;
+    }
+    if(rebuild) {
+        m_index.clear();
+    }
+    m_crawlQueue.clear();
+    m_crawlSeen.clear();
+    m_crawlVisited = 0;
+    m_crawling = true;
+    m_searchButton->setEnabled(false);
+    m_crawlQueue.push_back(u"0"_s);
+    setStatus(tr("Indexing…"));
+    fetchNextCrawlLevel();
+}
+
+void DlnaBrowserDialog::fetchNextCrawlLevel()
+{
+    while(!m_crawlQueue.isEmpty()) {
+        const QString id = m_crawlQueue.front();
+        m_crawlQueue.pop_front();
+        if(m_crawlSeen.contains(id) || m_index.wasCrawled(id)) {
+            // Already in the index from an earlier run. Without eventing or a
+            // usable SystemUpdateID this is assumed unchanged; a rebuild is the
+            // only way to notice changes.
+            continue;
+        }
+        m_crawlSeen.insert(id);
+        if(m_crawlVisited >= MaxCrawlContainers) {
+            finishCrawl(true); // completeness cannot be proven
+            return;
+        }
+        ++m_crawlVisited;
+        m_controller->crawlLevel(id);
+        return; // the response continues the crawl
+    }
+    m_index.markComplete();
+    finishCrawl(false);
+}
+
+void DlnaBrowserDialog::onCrawlLevelLoaded(const QString& objectId, const DlnaEntryList& entries, bool ok,
+                                           const QString& error)
+{
+    if(!m_crawling) {
+        return;
+    }
+    if(!ok) {
+        // Keep going: a partial index is still usable.
+        setStatus(tr("Indexing failed in %1: %2").arg(objectId, error));
+        fetchNextCrawlLevel();
+        return;
+    }
+
+    m_index.addLevel(entries);
+    m_index.markCrawled(objectId);
+    for(const DlnaEntry& entry : entries) {
+        if(entry.isContainer && !m_crawlSeen.contains(entry.id)) {
+            m_crawlQueue.push_back(entry.id);
+        }
+    }
+
+    if(m_crawlVisited % 25 == 0) {
+        setStatus(tr("Indexing… %1 items from %2 folders")
+                      .arg(m_index.entryCount())
+                      .arg(m_crawlVisited));
+    }
+    fetchNextCrawlLevel();
+}
+
+void DlnaBrowserDialog::finishCrawl(bool truncated)
+{
+    m_crawling = false;
+
+    if(truncated) {
+        setStatus(tr("Index limited to %1 folders: %2 items indexed")
+                      .arg(MaxCrawlContainers)
+                      .arg(m_index.entryCount()));
+    }
+    else {
+        setStatus(tr("Indexed %1 items from %2 folders")
+                      .arg(m_index.entryCount())
+                      .arg(m_index.crawledCount()));
+    }
+
+    if(!m_index.save(currentServerAddress(), m_controller->serverBase())) {
+        // The index is still usable for this session, just not for the next start.
+        setStatus(tr("Could not save the index"));
+    }
+    updateSearchState();
+
+    if(m_searchAfterCrawl) {
+        m_searchAfterCrawl = false;
+        showSearchResults();
+    }
 }
 
 void DlnaBrowserDialog::playSelected()

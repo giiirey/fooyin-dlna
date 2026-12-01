@@ -66,6 +66,13 @@ struct DlnaEntry
     int channels{0};
     //! Album art URI (upnp:albumArtURI), may be empty.
     QString albumArt;
+    /*!
+     * Folder the item was found in, e.g. "Root / All Music / Nick Cave".
+     * Not part of a Browse response: it is filled by the search index, which
+     * knows the parent chain, and is empty for items whose folder was never
+     * seen as a container entry.
+     */
+    QString containerPath;
 
     bool playable() const
     {

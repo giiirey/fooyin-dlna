@@ -62,6 +62,8 @@ void DlnaBrowserController::connectServer(const QString& hostPort)
     m_browse.reset();
     m_subtreeBrowse.reset();
     ++m_subtreeToken; // invalidate callbacks of a walk in flight
+    ++m_crawlToken; // invalidate callbacks of a crawl in flight
+    m_crawlBrowse.reset();
     m_subtreeItems.clear();
     m_subtreeQueue.clear();
     m_subtreeVisited = 0;
@@ -103,12 +105,34 @@ void DlnaBrowserController::browseSubtree(const QString& objectId, const DlnaEnt
     }
 }
 
+void DlnaBrowserController::crawlLevel(const QString& objectId)
+{
+    if(!m_crawlBrowse || objectId.isEmpty()) {
+        return;
+    }
+    const int token = m_crawlToken;
+    m_crawlBrowse->loadChildren(objectId, [this, token, objectId](const DlnaEntryList& entries, bool ok,
+                                                                   const QString& error) {
+        if(token != m_crawlToken) {
+            return;
+        }
+        DlnaEntryList result = entries;
+        for(auto& entry : result) {
+            entry.serverBase = m_info.base;
+        }
+        Q_EMIT crawlLevelLoaded(objectId, result, ok, error);
+    });
+}
+
 void DlnaBrowserController::processSubtreeLevel(int token, const QString& id, int depth,
                                                 const DlnaEntryList& entries)
 {
     if(token != m_subtreeToken) {
         return;
     }
+    // The walk keeps only items, so report the level itself: the search index
+    // needs the container entries to know which folder these items belong to.
+    Q_EMIT subtreeLevelSeen(id, entries);
     for(const DlnaEntry& entry : entries) {
         if(entry.isContainer) {
             if(depth + 1 > MaxSubtreeDepth) {
@@ -156,7 +180,11 @@ void DlnaBrowserController::fetchNextSubtreeContainer(int token)
             finishSubtreeWalk(token, {}, true);
             return;
         }
-        processSubtreeLevel(token, id, depth, entries);
+        DlnaEntryList level = entries;
+        for(auto& entry : level) {
+            entry.serverBase = m_info.base;
+        }
+        processSubtreeLevel(token, id, depth, level);
     });
 }
 
@@ -185,6 +213,8 @@ void DlnaBrowserController::reset()
     m_browse.reset();
     m_subtreeBrowse.reset();
     ++m_subtreeToken; // invalidate callbacks of a walk in flight
+    ++m_crawlToken; // invalidate callbacks of a crawl in flight
+    m_crawlBrowse.reset();
     m_subtreeItems.clear();
     m_subtreeQueue.clear();
     m_subtreeVisited = 0;
@@ -203,6 +233,7 @@ void DlnaBrowserController::handleResolved(const DlnaDeviceInfo& info)
     m_info = info;
     m_browse = std::make_unique<DlnaBrowse>(m_network, QUrl{info.controlUrl}, this);
     m_subtreeBrowse = std::make_unique<DlnaBrowse>(m_network, QUrl{info.controlUrl}, this);
+    m_crawlBrowse = std::make_unique<DlnaBrowse>(m_network, QUrl{info.controlUrl}, this);
     Q_EMIT connected(info);
 }
 

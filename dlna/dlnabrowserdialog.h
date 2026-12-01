@@ -25,6 +25,7 @@
 #include "dlnabrowse.h"
 #include "dlnabrowsercontroller.h"
 #include "dlnaentry.h"
+#include "dlnaindex.h"
 
 #include <gui/trackselectioncontroller.h>
 #include <utils/actions/widgetcontext.h>
@@ -39,6 +40,7 @@
 class QAction;
 class QComboBox;
 class QPoint;
+class QLineEdit;
 class QPushButton;
 class QLabel;
 class QTreeWidget;
@@ -81,12 +83,18 @@ public:
         Format,
         Bitrate,
         Size,
+        Path,
         ColumnCount
     };
 
     explicit DlnaItemsModel(QObject* parent = nullptr);
 
-    void setEntries(const DlnaEntryList& entries);
+    /*!
+     * @p preserveOrder keeps the order the caller passed, which is what search
+     * results need: they arrive ranked by relevance. Otherwise the remembered
+     * sort column is applied, as for a newly loaded folder.
+     */
+    void setEntries(const DlnaEntryList& entries, bool preserveOrder = false);
     [[nodiscard]] const DlnaEntryList& entries() const;
     [[nodiscard]] DlnaEntry entryAt(int row) const;
 
@@ -144,6 +152,20 @@ private:
     void loadContainer(const QString& objectId);
     void showFolderFiles(const QString& objectId, const DlnaEntryList& seed = {});
     void setTableEntries(const DlnaEntryList& items);
+    void onSearchClicked();
+    void onRebuildClicked();
+    void showSearchResults();
+    void updateSearchState();
+    /*!
+     * Walk the container queue for the search index. Browsing only ever sees
+     * the levels the user opened, so a full index has to come from this walk;
+     * containers already in the index are skipped, and completeness is only
+     * claimed when the walk finished without hitting its limits.
+     */
+    void startIndexCrawl(bool rebuild);
+    void fetchNextCrawlLevel();
+    void finishCrawl(bool truncated);
+    void onCrawlLevelLoaded(const QString& objectId, const DlnaEntryList& entries, bool ok, const QString& error);
     void playSelected();
     void addToPlaylist();
     void createPlaylist();
@@ -202,6 +224,21 @@ private:
     QPushButton* m_createPlaylistButton;
     QPushButton* m_queueButton;
     QLabel* m_countLabel;
+    QLineEdit* m_searchEdit;
+    QPushButton* m_searchButton;
+    QPushButton* m_rebuildButton;
+
+    DlnaIndex m_index;
+    QStringList m_crawlQueue;
+    QSet<QString> m_crawlSeen;
+    bool m_crawling{false};
+    bool m_searchAfterCrawl{false};
+    int m_crawlVisited{0};
+
+    // Bounds for the index walk. Search results are taken from the index rather
+    // than streamed, so a fixed result limit is enough.
+    static constexpr int MaxCrawlContainers = 1500;
+    static constexpr int MaxSearchResults = 200;
 
     QHash<QString, QTreeWidgetItem*> m_treeItems;
     QSet<QString> m_loadedObjects;

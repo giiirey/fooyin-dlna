@@ -24,6 +24,8 @@ create_fooyin_plugin(
         dlnabrowse.cpp
         dlnabrowsercontroller.h
         dlnabrowsercontroller.cpp
+        dlnaindex.h
+        dlnaindex.cpp
         dlnatrack.h
         dlnatrack.cpp
         dlnabrowserdialog.h

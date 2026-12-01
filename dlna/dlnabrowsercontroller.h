@@ -71,6 +71,12 @@ public:
      * reports @p exceeded with an empty list, so callers show nothing.
      */
     void browseSubtree(const QString& objectId, const DlnaEntryList& entries = {});
+    /*!
+     * Fetch the direct children of @p objectId once, for the search index.
+     * Kept separate from browseChildren so an index crawl can run while the
+     * tree is browsing.
+     */
+    void crawlLevel(const QString& objectId);
     //! Aborts any in-flight operation.
     void reset();
 
@@ -81,6 +87,13 @@ Q_SIGNALS:
     void childrenLoading(const QString& objectId);
     void childrenLoaded(const QString& objectId, const DlnaEntryList& entries, bool ok, const QString& error);
     void subtreeLoaded(const QString& objectId, const DlnaEntryList& entries, bool exceeded);
+    /*!
+     * One level seen during a subtree walk. The walk itself keeps only items,
+     * so the container entries it passes are reported here: without them the
+     * folder a walked item belongs to is not known.
+     */
+    void subtreeLevelSeen(const QString& containerId, const DlnaEntryList& entries);
+    void crawlLevelLoaded(const QString& objectId, const DlnaEntryList& entries, bool ok, const QString& error);
 
 private:
     void handleResolved(const DlnaDeviceInfo& info);
@@ -93,10 +106,12 @@ private:
     DlnaDevice m_device;
     std::unique_ptr<DlnaBrowse> m_browse;
     std::unique_ptr<DlnaBrowse> m_subtreeBrowse; // separate instance: the tree may browse concurrently
+    std::unique_ptr<DlnaBrowse> m_crawlBrowse;   // separate instance: an index crawl runs alongside the tree
     DlnaDeviceInfo m_info;
     bool m_connecting{false};
 
     int m_subtreeToken{0};
+    int m_crawlToken{0}; // invalidates callbacks of a crawl in flight
     QString m_subtreeRoot;
     DlnaEntryList m_subtreeItems;
     std::vector<std::pair<QString, int>> m_subtreeQueue; // pending containers: object id, depth
