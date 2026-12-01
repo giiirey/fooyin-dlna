@@ -113,6 +113,17 @@ QString codecName(const QString& mimeType)
     return {};
 }
 
+QString yearOf(const QString& date)
+{
+    // DIDL <date> is "YYYY", "YYYY-MM" or "YYYY-MM-DD"; the year is the leading
+    // four digits when the value starts with a year.
+    if(date.size() >= 4 && date.at(0).isDigit() && date.at(1).isDigit() && date.at(2).isDigit()
+       && date.at(3).isDigit()) {
+        return date.left(4);
+    }
+    return {};
+}
+
 int trackNumberKey(const QString& raw)
 {
     // "12", "012", "12/14" -> 12; empty -> 0, so tracks without a number sort
@@ -187,6 +198,7 @@ QVariant DlnaItemsModel::data(const QModelIndex& index, int role) const
         case Title: return e.title;
         case Artist: return e.artist;
         case Album: return e.album;
+        case Year: return yearOf(e.date);
         case Genre: return e.genre;
         case Duration: return formatDuration(e.durationMs);
         case Format: return codecName(e.mimeType);
@@ -211,6 +223,7 @@ QVariant DlnaItemsModel::headerData(int section, Qt::Orientation orientation, in
     case Title: return QObject::tr("Title");
     case Artist: return QObject::tr("Artist");
     case Album: return QObject::tr("Album");
+    case Year: return QObject::tr("Year");
     case Genre: return QObject::tr("Genre");
     case Duration: return QObject::tr("Length");
     case Format: return QObject::tr("Format");
@@ -227,6 +240,7 @@ bool DlnaItemsModel::lessThanColumn(Column column, const DlnaEntry& a, const Dln
     case Title: return a.title < b.title;
     case Artist: return a.artist < b.artist;
     case Album: return a.album < b.album;
+    case Year: return yearOf(a.date) < yearOf(b.date);
     case Genre: return a.genre < b.genre;
     case Duration: return a.durationMs < b.durationMs;
     case Format: return a.mimeType < b.mimeType;

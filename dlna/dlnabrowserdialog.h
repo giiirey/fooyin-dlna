@@ -75,6 +75,7 @@ public:
         Title,
         Artist,
         Album,
+        Year,
         Genre,
         Duration,
         Format,
